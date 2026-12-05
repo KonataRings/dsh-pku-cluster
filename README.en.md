@@ -358,6 +358,7 @@ scheduled tasks.
 | Login fails at `relay` | VPN down / relay not running | connect the VPN, restart DSH, check Diagnose |
 | Login fails at `password` / `otp` | wrong password, expired OTP (30 s) | use a fresh code; verify the phone clock |
 | Login fails at `connect` | wrong `loginHost`, no VPN, filtered port | check the host; ping works but 22 times out = access control, use the VPN |
+| Login fails at `config`: `account id is not set` | empty account id; usually a full WSL disk truncated the session file to 0 bytes | check `df -h /`, free space or grow the virtual disk, then log in again (§12 in docs/troubleshooting.md) |
 | Commands time out after login | VPN dropped, relay gone | `pku status`; reconnect and log in again |
 | A Diagnose item is red | see its `fix` text | follow it |
 | Job cannot find its script | the scheduler copies scripts | hardcode the working directory, pass `-D` |

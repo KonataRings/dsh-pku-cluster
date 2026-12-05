@@ -183,3 +183,50 @@ print(os.read(m, 4096).decode("utf-8", "ignore")[-120:])
 0.2 起每个会话各有一个中继，默认由系统分配端口（`relayPort: 0`）。如果旧版本里为 `2222` 配过防火墙或
 脚本，把 `relayPort` 设成 `2222` 即可让第一个会话优先占用它；并发会话仍会各自退到随机端口，因为一个端口
 只能有一个监听。
+
+---
+
+## 12. 登录报 `account id is not set`，其实是磁盘满
+
+**现象**
+
+```
+Login failed: account id is not set (stage: config)
+```
+
+学号填了、密码也对，报错却停在 `config`；面板里这个会话的 Account 反而变空，其他会话的 Account 还在。
+
+**含义**：`stage: config` 发生在 ssh 之前 —— 驱动打开会话文件时 `user` 是空的，密码根本没被用上。
+所以密码对错、验证码新旧都不影响这条报错。
+
+**原因**：会话文件是「先截断再写」。WSL 的根分区写满时 `open(path, "w")` 截断成功、写入失败
+（`No space left on device`），文件就留成 0 字节；下一次登录把这个空文件解析成 `{}`，`user` 自然为空。
+
+**确认**
+
+```bash
+df -h /                                         # Avail = 0 就是它
+stat ~/.pku-cluster/sessions/<集群>-<端点>.json    # Size: 0，Modify 正好是失败那一刻
+```
+
+其余会话文件里 `user` 仍在 —— 只有点登录时被重写的那一个坏了，这正是它看起来像「配置问题」的原因。
+
+**修复**：先腾出空间（可再生的缓存：`~/.cache/pip`、`~/.cache/pypoetry`、`~/.cache/uv`；或
+`journalctl --vacuum-size=100M`），或者扩容虚拟盘：
+
+```powershell
+wsl --shutdown
+wsl --manage <发行版> --resize 160GB      # 宿主盘要放得下多出来的部分
+```
+
+```bash
+sudo resize2fs /dev/sdd                   # 文件系统跟上，设备名以 lsblk 为准
+```
+
+然后重启 DSH 重新登录，会话文件会被重写。注意磁盘满时 ssh 连 ControlMaster 的 socket 都建不出来，
+所以受影响的不会只有登录页。
+
+**为什么宿主盘还有空间，WSL 却满了**：WSL 是一块 `ext4.vhdx`，容量上限在建盘时就定死了
+（由 `.wslconfig` 的 `defaultVhdSize` 决定，默认 1 TB），宿主盘的空闲空间不会自动借给它；改
+`defaultVhdSize` 只对之后新建的发行版生效，不会改造已有的盘。
+
