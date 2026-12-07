@@ -186,6 +186,23 @@ def session_files(driver, tmp: pathlib.Path) -> None:
     check(conf.get("host") == "data.example", "host was not backfilled from loginHost")
     check(conf.get("loginPort") == 22, "loginPort was not read")
 
+    # A session file that exists but cannot be parsed (the 0-byte file a failed
+    # write leaves behind, e.g. on a full disk) must not be reported as
+    # "account id is not set": that sends the user looking in the wrong place.
+    broken = driver.session_path("wm2:login")
+    broken.write_text("", encoding="utf-8")
+    conf = driver.load_config("wm2:login")
+    result = driver.login(conf, "hunter2", "123456")
+    check(result["stage"] == "config" and "unreadable" in result["error"],
+          f"a truncated session file should say so, got {result!r}")
+    check(driver.session_path("wm3:login").exists() is False,
+          "load_config must not create a session file")
+    # save_config must never persist the marker as if it were a real field.
+    driver.save_config(dict(conf, user="alice"))
+    saved = json.loads(broken.read_text(encoding="utf-8"))
+    check("_unreadable" not in saved, "save_config persisted the read-error marker")
+    check(saved.get("user") == "alice", "save_config did not rewrite a truncated file")
+
 
 def main() -> int:
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="pku-driver-"))

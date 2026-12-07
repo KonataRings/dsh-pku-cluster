@@ -105,8 +105,16 @@ def load_config(key: str) -> dict:
                 conf["loginPort"] = raw["port"]
             if not conf.get("host") and conf.get("loginHost"):
                 conf["host"] = conf["loginHost"]
-    except (OSError, ValueError):
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError) as exc:
+        # A missing file is normal (the plugin writes it before every login).
+        # A file that exists but cannot be parsed is not: saying "account id is
+        # not set" for a truncated file sends the user looking in the wrong
+        # place, so remember why and report that instead. The marker is not a
+        # DEFAULTS field, so it never reaches the file.
+        if path.exists():
+            conf["_unreadable"] = f"{path} cannot be read ({exc.__class__.__name__})"
     conf["key"] = str(conf.get("key") or "") or key
     conf["loginPort"] = int(conf.get("loginPort") or 22)
     conf["relayPort"] = int(conf.get("relayPort") or 2222)
@@ -134,9 +142,19 @@ def save_config(conf: dict) -> None:
     except (OSError, ValueError):
         merged = {}
     merged.update(conf)
+    merged.pop("_unreadable", None)
     if not merged.get("host") and merged.get("loginHost"):
         merged["host"] = merged["loginHost"]
-    path.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    text = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
+    # Same truncate-then-write hazard as the plugin's writer: on a full disk the
+    # live file would end up empty and the next login would lose the account id.
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    try:
+        tmp.chmod(0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
     try:
         path.chmod(0o600)
     except OSError:
@@ -161,6 +179,20 @@ def control_path(conf: dict) -> str:
     folder = CONF_DIR / "cm" / slug(str(conf.get("key") or ""))
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     return str(folder / "%r@%h-%p")
+
+
+def control_socket_path(conf: dict, host: str, port: int) -> str:
+    """The socket ssh will create, with the %r/%h/%p tokens filled in.
+
+    Needed to find the corpse of a master that died without cleaning up: ssh
+    would then open the stale socket path, print "already exists, disabling
+    multiplexing" and exit without ever creating a master.
+    """
+    user = str(conf.get("user") or "")
+    return (control_path(conf)
+            .replace("%r", user)
+            .replace("%h", host)
+            .replace("%p", str(port)))
 
 
 def control_opts(conf: dict) -> list[str]:
@@ -441,6 +473,10 @@ def _answer_prompts(cmd: str, password: str, otp: str, timeout: float = 45.0) ->
 def login(conf: dict, password: str, otp: str) -> dict:
     user = str(conf.get("user") or "").strip()
     if not user:
+        if conf.get("_unreadable"):
+            return {"ok": False, "stage": "config",
+                    "error": f"session file unreadable: {conf['_unreadable']}; "
+                             "log in again to rewrite it"}
         return {"ok": False, "stage": "config", "error": "account id is not set"}
     host, port = target(conf)
     if not host:
@@ -454,6 +490,19 @@ def login(conf: dict, password: str, otp: str) -> dict:
         stage = "relay" if conf.get("mode") == "relay" else "network"
         return {"ok": False, "stage": stage, "target": f"{host}:{port}",
                 "error": f"cannot reach {host}:{port} (VPN or relay not running?)"}
+
+    # A master that died without removing its socket (killed, or reaped with the
+    # process group it lived in) turns the next attempt into a plain connection:
+    # ssh sees the surviving socket, prints "already exists, disabling
+    # multiplexing" and exits, so `master_alive` says no and the login reports
+    # "ssh exited before the multiplexed connection was up". Clear the corpse.
+    stale = control_socket_path(conf, host, port)
+    if os.path.exists(stale):
+        try:
+            os.unlink(stale)
+            print(f"removed a stale control socket at {stale}", file=sys.stderr)
+        except OSError:
+            pass
 
     ctrl = " ".join(control_opts(conf))
     cmd = ("exec ssh -M -N -f -o StrictHostKeyChecking=accept-new "

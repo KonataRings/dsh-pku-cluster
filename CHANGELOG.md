@@ -1,5 +1,77 @@
 # Changelog
 
+## 0.3.0 — 2026-12-07
+
+**Features**
+
+- **「记住密码」** — a checkbox under the password field. Ticked, a *successful* login writes the
+  password to the host-side `~/.pku-cluster/credentials.json` (mode `600`), and the next visit
+  prefills the form. Un-ticked, nothing is written, and a previously saved password is deleted as
+  soon as the box is cleared. A failed attempt never touches what is stored, so an expired code does
+  not throw the saved password away. The OTP is **never** stored — two-factor still applies to every
+  connection, and the password is only kept, not used to skip authentication.
+- The stored password is keyed by session **and** account id (`wm1:login` ≠ `wm1:data`), so switching
+  to another account never prefills the old one's password. The page fetches it once per selected
+  session; the 10-second `/api/state` poll only carries the boolean `remembered`.
+
+**Notes**
+
+- The saved password is plaintext with mode `600` — the same trade-off every command-line password
+  cache makes. On Windows the mode is advisory and the user profile's permissions do the work.
+  Uninstall: delete `~/.pku-cluster/credentials.json` (or `rm -rf ~/.pku-cluster`).
+- `tests/test_credentials.mjs` covers per-session entries, account scoping, immediate forget, the file
+  disappearing with its last entry, a corrupt file reading as empty, and `0600` where POSIX modes
+  exist.
+- API: new `GET /api/credential?key=…&user=…` and `POST /api/forget`; `/api/login` accepts
+  `remember: true` and answers with `remembered` / `rememberError`.
+
+## 0.2.4 — 2026-12-07
+
+**Fixes**
+
+- `pku` serialises commands per session (`~/.pku-cluster/locks/<key>.lock`, `PKU_LOCK_TIMEOUT`,
+  default 120 s). The login nodes run OpenSSH 7.4, which **tears down the whole multiplexed
+  connection** when a second session opens on it: the first symptom is
+  `mux_client_request_session: read from master failed: Broken pipe`, then every command reports
+  "not connected" and the master disappears after the keepalive timeout. Two commands at once — an
+  agent running something while another session or a check fires — was enough to kill a live login,
+  and because the master only gives up after `ServerAliveInterval × CountMax` it looked like a
+  session that died "by itself after a few minutes".
+- Every non-interactive command now has a client-side deadline, enforced by killing the whole ssh
+  process group (`setsid` + `kill -9 -PGID`) so the channel is released and the master survives:
+  `status`/`jobs` 30 s, `log` 60 s, `run` 300 s, `push`/`pull`/`sbatch` 1800 s, `shell` unlimited
+  (`PKU_STATUS_TIMEOUT`, `PKU_LOG_TIMEOUT`, `PKU_RUN_TIMEOUT`, `PKU_TRANSFER_TIMEOUT`). A remote
+  process stuck in an uninterruptible filesystem read (an NFS export that stops answering) cannot be
+  killed remotely and used to hang the session — and the master — until it recovered.
+- `pku run` additionally wraps the remote command in `timeout` (same `PKU_RUN_TIMEOUT`), so a remote
+  process that *can* be killed is killed at the source.
+- A session that dies under a command (ssh exit 255, master gone) now removes the stale socket and
+  says what happened, instead of leaving the next command to rediscover a bare "not connected".
+- `login.py` clears a stale control socket before starting the master. Previously only `pku` did,
+  so after any unclean death every new login failed with
+  `ssh exited before the multiplexed connection was up (stage: post)` until the socket was removed
+  by hand.
+
+**Notes**
+
+- A command that stalls without a tty is a login-node quirk, not a plugin one: measured on
+  teaching-2, `sbatch --help` prints one line (`Submit batch job`) and then hangs, while the same
+  command in a real tty returns at once. Do not run such commands through `pku run`.
+- A `tail` on a file under `/nfs-share` was observed to print one line and then block in an
+  uninterruptible read; that leaves a process on the cluster until the mount recovers, but the
+  client-side deadline keeps the working connection intact. Use `pku shell` for reads like that.
+
+**Verification**
+
+- Reproduced the break deterministically: with a stalled `pku run` in flight, a second
+  `pku run true` produced `Broken pipe` and the master vanished; with the lock in place the second
+  command waits and then reports `another pku command is still using ...`.
+- `pku status` with no master exits 1 and names the socket it looked at; `pku sessions` works
+  without touching the cluster; holding the lock makes a second command wait `PKU_LOCK_TIMEOUT`
+  and then fail with the message above.
+- `tests/test_pku.sh` covers the deadline too: with an ssh that never answers, `pku log` returns in
+  about a second with `no answer after 1s` instead of hanging.
+
 ## 0.2.3 — 2026-11-18
 
 **Fixes**
