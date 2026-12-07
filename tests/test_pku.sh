@@ -96,4 +96,18 @@ test -e "$sock" && fail "down left the stale socket behind"
 # 6. The session list reads the same host the dial would.
 expect "$(bash "$pku" sessions 2>&1)" "wm1:login"
 
-echo "pku: target resolution and stale sockets OK"
+# 7. A command holds the session lock, so a second one waits and then says so
+#    instead of opening a second session on the same master (which the cluster's
+#    sshd answers by tearing the whole connection down).
+mkdir -p "$work/locks"
+flock -w 10 "$work/locks/wm1-login.lock" -c 'sleep 3' &
+lock_holder=$!
+sleep 0.3
+out=$(PKU_LOCK_TIMEOUT=1 bash "$pku" -c wm1:login status 2>&1 || true)
+case "$out" in
+  *"another pku command is still using 'wm1:login'"*) ;;
+  *) fail "expected the lock message, got: $out" ;;
+esac
+wait "$lock_holder" 2>/dev/null || true
+
+echo "pku: target resolution, stale sockets and session lock OK"

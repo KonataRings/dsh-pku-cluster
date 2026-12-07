@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.2.4 — 2026-12-07
+
+**Fixes**
+
+- `pku` serialises commands per session (`~/.pku-cluster/locks/<key>.lock`, `PKU_LOCK_TIMEOUT`,
+  default 120 s). The login nodes run OpenSSH 7.4, which **tears down the whole multiplexed
+  connection** when a second session opens on it: the first symptom is
+  `mux_client_request_session: read from master failed: Broken pipe`, then every command reports
+  "not connected" and the master disappears after the keepalive timeout. Two commands at once — an
+  agent running something while another session or a check fires — was enough to kill a live login,
+  and because the master only gives up after `ServerAliveInterval × CountMax` it looked like a
+  session that died "by itself after a few minutes".
+- `pku run` wraps the remote command in `timeout` (`PKU_RUN_TIMEOUT`, default 300 s, `0` disables),
+  so a stalled command cannot hold the only session slot.
+- A session that dies under a command (ssh exit 255, master gone) now removes the stale socket and
+  says what happened, instead of leaving the next command to rediscover a bare "not connected".
+- `login.py` clears a stale control socket before starting the master. Previously only `pku` did,
+  so after any unclean death every new login failed with
+  `ssh exited before the multiplexed connection was up (stage: post)` until the socket was removed
+  by hand.
+
+**Notes**
+
+- A command that stalls without a tty is a login-node quirk, not a plugin one: measured on
+  teaching-2, `sbatch --help` prints one line (`Submit batch job`) and then hangs, while the same
+  command in a real tty returns at once. Do not run such commands through `pku run`.
+
+**Verification**
+
+- Reproduced the break deterministically: with a stalled `pku run` in flight, a second
+  `pku run true` produced `Broken pipe` and the master vanished; with the lock in place the second
+  command waits and then reports `another pku command is still using ...`.
+- `pku status` with no master exits 1 and names the socket it looked at; `pku sessions` works
+  without touching the cluster; holding the lock makes a second command wait `PKU_LOCK_TIMEOUT`
+  and then fail with the message above.
+
 ## 0.2.3 — 2026-11-18
 
 **Fixes**

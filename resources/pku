@@ -151,10 +151,46 @@ require_master() {
   die "session '$KEY' is not connected (no socket at $sock); log in from the DSH sidebar ('Connect cluster') first"
 }
 
+# --- one session at a time -------------------------------------------------
+# These login nodes run an old sshd (OpenSSH 7.4) that does not survive a second
+# session on one multiplexed connection: the master dies on the spot and every
+# later command fails with "mux_client_request_session: read from master failed:
+# Broken pipe". A long or stalled command occupies the only session slot, so
+# serialising is what keeps it from taking the shared connection down with it.
+LOCKFILE=""
+run_locked() {
+  local dir="$CONF_DIR/locks" wait_for="${PKU_LOCK_TIMEOUT:-120}" lock rc
+  mkdir -p "$dir" 2>/dev/null || { dispatch "$@"; return $?; }
+  lock="$dir/$(printf '%s' "$KEY" | sed 's/:/-/g; s/[^0-9A-Za-z._-]\+/-/g').lock"
+  # A block redirection, not `exec 9>…`: a failed exec redirection takes the
+  # whole non-interactive shell down without a word.
+  {
+    flock -w "$wait_for" 9 \
+      || die "another pku command is still using '$KEY' (waited ${wait_for}s); finish it or raise PKU_LOCK_TIMEOUT"
+    dispatch "$@"
+    rc=$?
+    broken_connection_hint "$rc"
+    return "$rc"
+  } 9>"$lock"
+}
+
+# Wrap a remote command so a stalled one cannot hold the session forever.
+# PKU_RUN_TIMEOUT=0 disables the wrapper.
+remote_with_timeout() {
+  local limit="${PKU_RUN_TIMEOUT:-300}"
+  if [ "$limit" = "0" ] || ! command -v timeout >/dev/null 2>&1; then
+    printf '%s' "$*"
+    return 0
+  fi
+  printf 'timeout -k 5 %s sh -c %q' "$limit" "$*"
+}
+
+dispatch() {
 case "${1:-}" in
   status)  require_master
            ssh "${H_OPTS[@]}" "$H" 'echo "host: $(hostname)"; echo "user: $(whoami)"; echo "home: $(pwd)"; echo "load: $(uptime | sed "s/.*load average: //")"' ;;
-  run)     require_master; shift; [ $# -ge 1 ] || die "usage: pku run '<command>'"; ssh "${H_OPTS[@]}" "$H" "$*" ;;
+  run)     require_master; shift; [ $# -ge 1 ] || die "usage: pku run '<command>'"
+           ssh "${H_OPTS[@]}" "$H" "$(remote_with_timeout "$*")" ;;
   push)    require_master; shift; [ $# -eq 2 ] || die "usage: pku push <local> <remote>"; rsync -avz -e "ssh ${H_OPTS[*]}" "$1" "$H:$2" ;;
   pull)    require_master; shift; [ $# -eq 2 ] || die "usage: pku pull <remote> <local>"; rsync -avz -e "ssh ${H_OPTS[*]}" "$H:$1" "$2" ;;
   sbatch)  require_master; shift; [ $# -ge 1 ] || die "usage: pku sbatch <script> [remote_dir]"
@@ -200,6 +236,34 @@ usage: pku [-c <cluster>[:<endpoint>]] <command>
   shell                interactive shell
   down                 drop this session's multiplexed connection
   sessions             list the registered sessions
+
+environment:
+  PKU_LOCK_TIMEOUT     seconds to wait for another pku command (default 120)
+  PKU_RUN_TIMEOUT      remote timeout for `run`, 0 disables (default 300)
 EOF
   ;;
 esac
+}
+
+# 255 is ssh's own failure code: say that the connection died under us instead
+# of leaving the next command to rediscover it.
+broken_connection_hint() {
+  local rc="${1:-0}" sock
+  [ "$rc" -eq 255 ] || return 0
+  check >/dev/null 2>&1 && return 0
+  sock=$(socket_path)
+  [ -S "$sock" ] && rm -f "$sock" 2>/dev/null
+  cat >&2 <<EOF
+note: the multiplexed connection for '$KEY' is gone.
+  Two sessions at once kill it on this cluster's sshd, and a stalled command
+  can hold the only session slot. The stale socket was removed — log in again
+  from the DSH sidebar, and bound long commands with PKU_RUN_TIMEOUT.
+EOF
+}
+
+# Commands that talk to the cluster take the session lock; the rest do not.
+case "${1:-}" in
+  ""|help|-h|--help|sessions) dispatch "$@"; exit $? ;;
+  *) run_locked "$@"; exit $? ;;
+esac
+

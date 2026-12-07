@@ -183,3 +183,47 @@ print(os.read(m, 4096).decode("utf-8", "ignore")[-120:])
 0.2 起每个会话各有一个中继，默认由系统分配端口（`relayPort: 0`）。如果旧版本里为 `2222` 配过防火墙或
 脚本，把 `relayPort` 设成 `2222` 即可让第一个会话优先占用它；并发会话仍会各自退到随机端口，因为一个端口
 只能有一个监听。
+
+---
+
+## 12. 两个命令同时跑会把复用连接弄死
+
+**现象**
+
+同一个会话上并发跑了两条命令之后，第二条报：
+
+```
+mux_client_request_session: read from master failed: Broken pipe
+```
+
+紧接着所有命令都 `not connected`，侧边栏状态点变灰；`~/.pku-cluster/cm/<key>/` 里有时还留着 socket。
+看起来像"过了几分钟自己掉线"，因为 master 还要等保活超时才退出。
+
+**原因**
+
+- 登录节点是很老的 `OpenSSH 7.4`：在同一条多路复用连接上再开第二条会话时，它会把整条连接弄断，而不是
+  礼貌拒绝。2026-12-06 实测：master 正常时报 `Master running`，另一个会话正在跑时再发一条
+  `pku run true`，当场就是 `Broken pipe`，master 随即消失。
+- 一条"卡住"的远端命令会长期占着那条会话。本机实测 `pku run 'sbatch --help'` 只输出一行
+  `Submit batch job` 就再也不动（同一个命令在真 tty 里是秒回的，这是登录节点侧的行为），它一占，
+  任何第二条命令都会触发上面那条。
+- 断链之后 master 要等 `ServerAliveInterval=30 × ServerAliveCountMax=6`（约 3 分钟）才判定失败，
+  所以从外部看是"几分钟后自己掉了"，而不是立刻报错。
+
+**现在的处理**
+
+- `pku` 对每条会话加了文件锁（`~/.pku-cluster/locks/<key>.lock`）：同一会话的命令排队，不再并发撞车。
+  等太久会明确报 `another pku command is still using ...`；等待上限是 `PKU_LOCK_TIMEOUT`（默认 120 秒）。
+- `pku run` 默认给远端命令套一层 `timeout`（`PKU_RUN_TIMEOUT`，默认 300 秒；设 0 关闭），卡住的命令会被
+  远端杀掉，不再永久占着会话通道。
+- ssh 退出码 255 且 master 已经不在时，`pku` 会顺手清掉残留 socket，并说明"共享连接断了，请重新登录"，
+  而不是笼统的 `not connected`。
+- `login.py` 在起 master 之前也会清残留 socket（此前只有 `pku` 清，于是掉线之后每次重新登录都卡在
+  `ssh exited before the multiplexed connection was up (stage: post)`）。
+
+**仍然存在**
+
+集群侧为什么断得这么脆，我们看不到它的 `sshd_config`（`MaxSessions` 之类）。并发已经被消除，但"在一条
+会话里跑会卡住/交互式的命令"本身仍然不健康：这类命令请别走 `pku run`，用 `pku shell` 或直接
+`ssh` 另开一条连接。
+
