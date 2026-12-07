@@ -110,4 +110,24 @@ case "$out" in
 esac
 wait "$lock_holder" 2>/dev/null || true
 
-echo "pku: target resolution, stale sockets and session lock OK"
+# 8. A command that never answers is dropped by the client-side deadline, so a
+#    stuck filesystem read on the cluster cannot hold the session forever.
+mkdir -p "$work/slowbin"
+cat > "$work/slowbin/ssh" <<'SH'
+#!/bin/sh
+case "$*" in
+  *" -O "*) exit 0 ;;
+esac
+sleep 5
+SH
+chmod +x "$work/slowbin/ssh"
+start=$(date +%s)
+out=$(PATH="$work/slowbin:$PATH" PKU_LOG_TIMEOUT=1 bash "$pku" -c wm1:login log some.log 35 2>&1 || true)
+elapsed=$(( $(date +%s) - start ))
+case "$out" in
+  *"no answer after 1s"*) ;;
+  *) fail "expected the deadline message, got: $out" ;;
+esac
+[ "$elapsed" -le 3 ] || fail "the deadline took ${elapsed}s, expected about 1s"
+
+echo "pku: target resolution, stale sockets, session lock and deadlines OK"

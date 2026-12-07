@@ -185,23 +185,66 @@ remote_with_timeout() {
   printf 'timeout -k 5 %s sh -c %q' "$limit" "$*"
 }
 
+# Hard client-side deadline. A remote process stuck in an uninterruptible read
+# (an NFS export that stops answering is the one seen here) never returns and
+# never honours a remote `timeout`, so the ssh client must be killed instead:
+# the channel goes away, the multiplexed master stays alive, and the next
+# command starts clean. The first watchdog argument is the budget in seconds;
+# 0 disables it.
+with_deadline() {
+  local limit="${1:-0}" rc=0 pid dog
+  shift
+  if [ "$limit" = "0" ]; then
+    "$@"
+    return $?
+  fi
+  # setsid gives the command its own process group, so the deadline can kill the
+  # whole tree: killing only ssh would leave its children holding the pipe open.
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$@" &
+    pid=$!
+    ( sleep "$limit"; kill -9 -"$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null ) &
+  else
+    "$@" &
+    pid=$!
+    ( sleep "$limit"; kill -9 "$pid" 2>/dev/null ) &
+  fi
+  dog=$!
+  wait "$pid" || rc=$?
+  kill "$dog" 2>/dev/null
+  wait "$dog" 2>/dev/null
+  if [ "$rc" -eq 137 ]; then
+    printf 'error: no answer after %ss — the command was dropped (the remote side may be stuck in a filesystem read); the connection is kept\n' "$limit" >&2
+    return 124
+  fi
+  return "$rc"
+}
+
+do_sbatch() {
+  ssh "${H_OPTS[@]}" "$H" "mkdir -p $rd" \
+    && rsync -az -e "ssh ${H_OPTS[*]}" "$f" "$H:$rd/" \
+    && ssh "${H_OPTS[@]}" "$H" "cd $rd && sbatch $(basename "$f")"
+}
+
 dispatch() {
 case "${1:-}" in
   status)  require_master
-           ssh "${H_OPTS[@]}" "$H" 'echo "host: $(hostname)"; echo "user: $(whoami)"; echo "home: $(pwd)"; echo "load: $(uptime | sed "s/.*load average: //")"' ;;
+           with_deadline "${PKU_STATUS_TIMEOUT:-30}" ssh "${H_OPTS[@]}" "$H" 'echo "host: $(hostname)"; echo "user: $(whoami)"; echo "home: $(pwd)"; echo "load: $(uptime | sed "s/.*load average: //")"' ;;
   run)     require_master; shift; [ $# -ge 1 ] || die "usage: pku run '<command>'"
-           ssh "${H_OPTS[@]}" "$H" "$(remote_with_timeout "$*")" ;;
-  push)    require_master; shift; [ $# -eq 2 ] || die "usage: pku push <local> <remote>"; rsync -avz -e "ssh ${H_OPTS[*]}" "$1" "$H:$2" ;;
-  pull)    require_master; shift; [ $# -eq 2 ] || die "usage: pku pull <remote> <local>"; rsync -avz -e "ssh ${H_OPTS[*]}" "$H:$1" "$2" ;;
+           with_deadline "${PKU_RUN_TIMEOUT:-300}" ssh "${H_OPTS[@]}" "$H" "$(remote_with_timeout "$*")" ;;
+  push)    require_master; shift; [ $# -eq 2 ] || die "usage: pku push <local> <remote>"
+           with_deadline "${PKU_TRANSFER_TIMEOUT:-1800}" rsync -avz -e "ssh ${H_OPTS[*]}" "$1" "$H:$2" ;;
+  pull)    require_master; shift; [ $# -eq 2 ] || die "usage: pku pull <remote> <local>"
+           with_deadline "${PKU_TRANSFER_TIMEOUT:-1800}" rsync -avz -e "ssh ${H_OPTS[*]}" "$H:$1" "$2" ;;
   sbatch)  require_master; shift; [ $# -ge 1 ] || die "usage: pku sbatch <script> [remote_dir]"
            f="$1"; rd="${2:-~/jobs}"
-           ssh "${H_OPTS[@]}" "$H" "mkdir -p $rd" \
-             && rsync -az -e "ssh ${H_OPTS[*]}" "$f" "$H:$rd/" \
-             && ssh "${H_OPTS[@]}" "$H" "cd $rd && sbatch $(basename "$f")" ;;
-  jobs)    require_master; ssh "${H_OPTS[@]}" "$H" 'squeue -u "$USER" 2>/dev/null || cqueue' ;;
-  log)     require_master; shift; [ $# -ge 1 ] || die "usage: pku log <file> [lines]"; ssh "${H_OPTS[@]}" "$H" "tail -n ${2:-60} $1" ;;
+           with_deadline "${PKU_TRANSFER_TIMEOUT:-1800}" do_sbatch ;;
+  jobs)    require_master
+           with_deadline "${PKU_STATUS_TIMEOUT:-30}" ssh "${H_OPTS[@]}" "$H" 'squeue -u "$USER" 2>/dev/null || cqueue' ;;
+  log)     require_master; shift; [ $# -ge 1 ] || die "usage: pku log <file> [lines]"
+           with_deadline "${PKU_LOG_TIMEOUT:-60}" ssh "${H_OPTS[@]}" "$H" "tail -n ${2:-60} $1" ;;
   shell)   require_master; exec ssh "${H_OPTS[@]}" "$H" ;;
-  down)    if ssh "${H_OPTS[@]}" -O exit "$H" 2>/dev/null; then
+  down)    if with_deadline 20 ssh "${H_OPTS[@]}" -O exit "$H" 2>/dev/null; then
              echo "disconnected $KEY"
            else
              sock=$(socket_path)
@@ -239,7 +282,10 @@ usage: pku [-c <cluster>[:<endpoint>]] <command>
 
 environment:
   PKU_LOCK_TIMEOUT     seconds to wait for another pku command (default 120)
-  PKU_RUN_TIMEOUT      remote timeout for `run`, 0 disables (default 300)
+  PKU_RUN_TIMEOUT      deadline for `run`, 0 disables it (default 300)
+  PKU_LOG_TIMEOUT      deadline for `log` (default 60)
+  PKU_STATUS_TIMEOUT   deadline for `status` and `jobs` (default 30)
+  PKU_TRANSFER_TIMEOUT deadline for `push`, `pull` and `sbatch` (default 1800)
 EOF
   ;;
 esac

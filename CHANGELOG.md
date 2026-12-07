@@ -12,8 +12,14 @@
   agent running something while another session or a check fires — was enough to kill a live login,
   and because the master only gives up after `ServerAliveInterval × CountMax` it looked like a
   session that died "by itself after a few minutes".
-- `pku run` wraps the remote command in `timeout` (`PKU_RUN_TIMEOUT`, default 300 s, `0` disables),
-  so a stalled command cannot hold the only session slot.
+- Every non-interactive command now has a client-side deadline, enforced by killing the whole ssh
+  process group (`setsid` + `kill -9 -PGID`) so the channel is released and the master survives:
+  `status`/`jobs` 30 s, `log` 60 s, `run` 300 s, `push`/`pull`/`sbatch` 1800 s, `shell` unlimited
+  (`PKU_STATUS_TIMEOUT`, `PKU_LOG_TIMEOUT`, `PKU_RUN_TIMEOUT`, `PKU_TRANSFER_TIMEOUT`). A remote
+  process stuck in an uninterruptible filesystem read (an NFS export that stops answering) cannot be
+  killed remotely and used to hang the session — and the master — until it recovered.
+- `pku run` additionally wraps the remote command in `timeout` (same `PKU_RUN_TIMEOUT`), so a remote
+  process that *can* be killed is killed at the source.
 - A session that dies under a command (ssh exit 255, master gone) now removes the stale socket and
   says what happened, instead of leaving the next command to rediscover a bare "not connected".
 - `login.py` clears a stale control socket before starting the master. Previously only `pku` did,
@@ -26,6 +32,9 @@
 - A command that stalls without a tty is a login-node quirk, not a plugin one: measured on
   teaching-2, `sbatch --help` prints one line (`Submit batch job`) and then hangs, while the same
   command in a real tty returns at once. Do not run such commands through `pku run`.
+- A `tail` on a file under `/nfs-share` was observed to print one line and then block in an
+  uninterruptible read; that leaves a process on the cluster until the mount recovers, but the
+  client-side deadline keeps the working connection intact. Use `pku shell` for reads like that.
 
 **Verification**
 
@@ -35,6 +44,8 @@
 - `pku status` with no master exits 1 and names the socket it looked at; `pku sessions` works
   without touching the cluster; holding the lock makes a second command wait `PKU_LOCK_TIMEOUT`
   and then fail with the message above.
+- `tests/test_pku.sh` covers the deadline too: with an ssh that never answers, `pku log` returns in
+  about a second with `no answer after 1s` instead of hanging.
 
 ## 0.2.3 — 2026-11-18
 

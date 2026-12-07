@@ -214,16 +214,34 @@ mux_client_request_session: read from master failed: Broken pipe
 
 - `pku` 对每条会话加了文件锁（`~/.pku-cluster/locks/<key>.lock`）：同一会话的命令排队，不再并发撞车。
   等太久会明确报 `another pku command is still using ...`；等待上限是 `PKU_LOCK_TIMEOUT`（默认 120 秒）。
-- `pku run` 默认给远端命令套一层 `timeout`（`PKU_RUN_TIMEOUT`，默认 300 秒；设 0 关闭），卡住的命令会被
-  远端杀掉，不再永久占着会话通道。
+- **每条非交互命令都有客户端侧的死线**，到点由 `pku` 自己把整条 ssh 进程组杀掉（`setsid` + `kill -9 -PGID`），
+  通道随之释放，master 不受牵连：
+
+  | 命令 | 默认死线 | 环境变量 |
+  |---|---|---|
+  | `status` / `jobs` | 30 秒 | `PKU_STATUS_TIMEOUT` |
+  | `log` | 60 秒 | `PKU_LOG_TIMEOUT` |
+  | `run` | 300 秒 | `PKU_RUN_TIMEOUT` |
+  | `push` / `pull` / `sbatch` | 1800 秒 | `PKU_TRANSFER_TIMEOUT` |
+  | `shell` | 不限（交互） | — |
+
+  超时会报 `no answer after Ns — the command was dropped ...; the connection is kept`。
+- `pku run` 额外在远端套一层 `timeout`（同一个 `PKU_RUN_TIMEOUT`），能杀的远端进程会当场杀掉。
 - ssh 退出码 255 且 master 已经不在时，`pku` 会顺手清掉残留 socket，并说明"共享连接断了，请重新登录"，
   而不是笼统的 `not connected`。
 - `login.py` 在起 master 之前也会清残留 socket（此前只有 `pku` 清，于是掉线之后每次重新登录都卡在
   `ssh exited before the multiplexed connection was up (stage: post)`）。
 
+**卡住的是远端读取（NFS）时**
+
+2026-12-07 实测的一条：`tail -35 1E_sp.out`（文件在 `/nfs-share`）只打出第一行标题就再没有输出——
+卡住的是远端那个 `tail` 的 read，不是网络。这种进程处于 uninterruptible 状态，远端 `timeout` 也杀不掉它，
+所以只能由客户端侧死线收场：`pku` 到点杀掉自己的 ssh 进程组，通道释放，master 继续可用（那个远端进程
+会留在集群上，等 NFS 恢复后自行结束）。遇到这种文件，用 `pku shell` 进交互会话去读，别走 `pku run`
+或 `pku log`。
+
 **仍然存在**
 
-集群侧为什么断得这么脆，我们看不到它的 `sshd_config`（`MaxSessions` 之类）。并发已经被消除，但"在一条
-会话里跑会卡住/交互式的命令"本身仍然不健康：这类命令请别走 `pku run`，用 `pku shell` 或直接
-`ssh` 另开一条连接。
+集群侧为什么断得这么脆，我们看不到它的 `sshd_config`（`MaxSessions` 之类）。并发和死锁都已经在客户端
+消化掉，但"一条会话跑很久"本身仍然不健康：长任务请 `sbatch` 到计算节点，别在登录节点上跑。
 
