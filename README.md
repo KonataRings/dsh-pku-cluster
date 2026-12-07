@@ -14,7 +14,8 @@
 
 - **一次认证，8 小时复用** — 密码 + OTP 只输一次，之后 `ssh` / `scp` / `rsync` 都走同一条
   OpenSSH ControlMaster 连接。
-- **凭据不落盘** — 密码与验证码只经 stdin 交给登录驱动，随后即被丢弃；插件不保存任何密钥。
+- **密码可选记住** — 勾选面板里的「记住密码」，只有登录成功才把密码写入本机
+  `~/.pku-cluster/credentials.json`（权限 600），下次自动填入；验证码永不保存，每次新连接仍要 OTP。
 - **WSL 与 VPN 的桥** — Windows 上 VPN 只接管 Windows 网络栈，WSL2 拿不到路由；插件内置一个
   loopback 中继把这条路补上（详见[工作方式](#工作方式)）。
 - **零 Python 依赖** — 登录驱动只用标准库 `pty`，不需要 pip、不需要 `pexpect`。
@@ -164,7 +165,8 @@ Windows 下请使用 WSL 发行版；一个都没有时，面板会直接提示�
 2. 点侧边栏 **连接集群**，第一条选 WSL 发行版，第二条选要登录的会话（集群 × 节点）。
 3. 填写：
    - **学号** — 按会话保存在 `~/.pku-cluster/sessions/<集群>-<端点>.json`（不是机密，权限 600）；
-   - **密码** — 开卡时的门户密码；
+   - **密码** — 开卡时的门户密码；下面的「记住密码」勾上，下次打开面板会自动填好
+     （见[安全与隐私](#安全与隐私)）；
    - **OTP** — 手机令牌里的 6 位数字（只有 30 秒有效，别提前抄）。
 4. 点 **Log in**。首次连接会确认主机指纹（插件已用 `StrictHostKeyChecking=accept-new` 自动接受）。
 5. 状态点变绿、面板显示 `connected` 即成功。
@@ -177,8 +179,11 @@ Windows 下请使用 WSL 发行版；一个都没有时，面板会直接提示�
 
 登录成功后，agent 和你在 WSL 里都可以用 `~/.pku-cluster/pku`。默认操作**当前选中的会话**，用 `-c` 指定别的：
 
+第一次远端操作会打开一条持久 SSH 通道。后续命令、传输和提交都在同一条通道上依次执行，登录节点需要能运行 `python3`。
+
 | 命令 | 作用 |
 |---|---|
+| `pku check` | 检查 SSH 主连接，不打开远端通道 |
 | `pku -c wm1 status` | 指定会话：`集群` 或 `集群:端点`（如 `wm1:data`） |
 | `pku sessions` | 列出注册的会话与账号 |
 | `pku status` | 连接是否活着 + 登录节点信息 |
@@ -234,7 +239,7 @@ pku log proj/job.out 80
 
 ```markdown
 ## 集群（北大教学二号）
-- 连接：先连 VPN，再在 DSH 侧边栏「连接集群」登录；连接状态用 `pku status` 查。
+- 连接：先连 VPN，再在 DSH 侧边栏「连接集群」登录；连接状态用 `pku check` 查。所有远端操作都通过 `pku` 发起，避免直接调用 `ssh -o ControlPath=...`。
 - 命令（在 WSL 里执行 `~/.pku-cluster/pku`）：
   `status` / `run '<cmd>'` / `push` / `pull` / `sbatch` / `jobs` / `log`。
 - 规则：登录节点禁止跑计算，一律 `sbatch`；脚本里写死绝对工作目录；
@@ -285,7 +290,7 @@ pku log proj/job.out 80
 
 ```
 DSH 页面 / 侧边栏
-   │  ① 学号 + 密码 + OTP（只在内存里，经 stdin 交给驱动）
+   │  ① 学号 + 密码 + OTP（经 stdin；勾选「记住密码」时密码另存于宿主）
    ▼
 login.py（WSL 或本机 bash，标准库 pty）
    │  ② 用 pty 应答 "Password:" 与 "Verification Code:"
@@ -344,6 +349,7 @@ ControlMaster 让「一次认证、多次复用」成为可能，这是在不牺
 | `login.py` | `700` | 登录驱动（标准库 pty，无第三方依赖）；bash 目标使用 |
 | `pku` | `700` | 命令行包装器（status/run/push/pull/sbatch…）；bash 目标使用 |
 | `sessions/<集群>-<端点>.json` | `600` | 会话参数 + 学号（属于当前目标） |
+| `credentials.json` | `600` | 「记住密码」勾选后保存的密码（宿主持有；取消勾选即删除） |
 | `clusters.json` | - | 集群目录（宿主持有） |
 | `selected-session.json` | - | 上次选中的会话（宿主持有） |
 | `target.json` | - | 页面顶部选中的运行目标（属于宿主） |
@@ -373,6 +379,8 @@ ssh -O exit pku 2>/dev/null  # 可选：先断开复用连接（如果还在）
 | 登录报 `no password prompt seen: …` | ssh 没在 pty 上打印提示（0.2 之前缺控制终端），或 ssh 自己先失败 | 0.2 起用 `pty.fork()` 分配控制终端；冒号后面是 ssh 的原话，按它排查 |
 | 登录成功但命令超时 | VPN 掉线、中继被回收 | `pku status`；重连 VPN 后重新登录 |
 | Diagnose 有红项 | 见每项的 fix 提示 | 按提示安装/修复 |
+| 勾了「记住密码」，下次却没自动填入 | 密码按「会话 + 学号」保存 | 确认还是同一个会话、学号没改过；看 `~/.pku-cluster/credentials.json` 是否还在 |
+| 登录成功但提示密码没保存 | `~/.pku-cluster` 不可写 | 检查磁盘/权限，或关掉 `autoInstall` 后自行保证目录可写 |
 | 作业报找不到脚本文件 | 调度器复制脚本执行 | 脚本里写死绝对工作目录，提交加 `-D` |
 | 作业 OOM / Aborted | `OMP_NUM_THREADS` 被传成 `"4.00"` | 先取整再 export |
 
@@ -383,7 +391,10 @@ ssh -O exit pku 2>/dev/null  # 可选：先断开复用连接（如果还在）
 
 ## 安全与隐私
 
-- **不保存密码与 OTP**：只经 stdin 传给驱动；驱动应答完提示后即丢弃，连接由 OpenSSH 持有。
+- **密码默认不落盘**：只经 stdin 传给驱动，应答完两条提示即丢弃，连接由 OpenSSH 持有。
+- **「记住密码」是显式选择**：勾选后，并且只有登录成功，才把密码以明文写进
+  `~/.pku-cluster/credentials.json`（POSIX 上权限 600；Windows 上依靠用户目录自身的权限）。
+  验证码**永不保存**，所以每次新连接仍要输 OTP；取消勾选会立即删除对应条目。
 - **学号不是机密**，但同样按 `600` 存放。
 - **HTTP 路由仅接受 loopback**：`req.socket.remoteAddress` 必须是 `127.0.0.1`/`::1`，
   且 `Host` 头必须是 `localhost`/`127.0.0.1`。即使你把 DSH 通过移动访问/LAN 暴露出去，
@@ -433,6 +444,7 @@ ssh -O exit pku 2>/dev/null  # 可选：先断开复用连接（如果还在）
 dsh-pku-cluster/
 ├─ lib/
 │  ├─ index.js       宿主插件：路由、内置中继、资产安装、页面
+│  ├─ credentials.js 「记住密码」的宿主侧存储（权限 600）
 │  └─ client.js      客户端模块：侧边栏按钮（sidebar.footer.action）
 ├─ resources/
 │  ├─ login.py       登录驱动（标准库 pty）
@@ -491,7 +503,8 @@ A：重连 VPN，然后在面板里再登录一次。面板状态点会变红提
 A：不会。密码走 stdin 交给 pty，不经过任何 shell 拼接。
 
 **Q：插件会存我的密码吗？**
-A：不会。密码和 OTP 只在内存中短暂存在，用于应答 ssh 的两条提示。
+A：只有勾选「记住密码」时才会：登录成功后写入本机 `~/.pku-cluster/credentials.json`，下次打开面板
+自动填入。不勾选就不落盘；验证码任何时候都不保存，所以重新连接仍要输 OTP。
 
 **Q：能连别的集群吗？**
 A：改 `loginHost`/`loginPort` 可以连上任何「密码 + OTP」的 SSH 集群，但 `pku` 里的

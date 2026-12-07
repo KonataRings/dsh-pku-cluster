@@ -16,8 +16,8 @@ terminal and retyping the password and OTP every few minutes.
 
 - **One login, eight hours of reuse** — password + OTP once, then `ssh` / `scp` / `rsync` ride
   the same OpenSSH ControlMaster.
-- **No stored credentials** — password and OTP travel over stdin to a driver and are discarded;
-  the plugin keeps no keys.
+- **No stored credentials by default** — password and OTP travel over stdin to a driver and are
+  discarded; the opt-in "记住密码" box is the only exception (see [Security and privacy](#security-and-privacy)).
 - **Bridges WSL and the Windows VPN** — the VPN only affects the Windows stack; WSL2 does not
   inherit its routes. The plugin runs a loopback relay to close that gap
   (see [How it works](#how-it-works)).
@@ -164,7 +164,8 @@ connected ones are marked "已连接".
 2. Click **Connect cluster** in the sidebar.
 3. Fill in:
    - **Account id** — stored in `~/.pku-cluster/config.json` (not a secret; mode `600`);
-   - **Password** — the portal password from account creation;
+   - **Password** — the portal password from account creation; tick **记住密码** under the field to
+     keep it for the next visit (see [Security and privacy](#security-and-privacy));
    - **One-time code** — the 6 digits from your authenticator (valid for 30 s only).
 4. Press **Log in**. The first connection accepts the host key automatically
    (`StrictHostKeyChecking=accept-new`).
@@ -179,8 +180,11 @@ reachability and the account id, with a concrete fix per failure.
 
 Once logged in, both you and the agent can use `~/.pku-cluster/pku` inside WSL:
 
+The first remote operation opens one persistent SSH channel. Later commands, transfers, and submissions share that channel. The login node must have `python3` on its PATH.
+
 | Command | Purpose |
 |---|---|
+| `pku check` | check the SSH master without opening a remote channel |
 | `pku status` | connection state + login node |
 | `pku run '<command>'` | run on the **login node** (submit/inspect only — no heavy compute) |
 | `pku push <local> <remote>` | rsync upload |
@@ -229,7 +233,7 @@ New conversations do not know this convention. Add this to `AGENTS.md` (or wrap 
 
 ```markdown
 ## Cluster (PKU Teaching-2)
-- Connect the VPN, then log in from the DSH sidebar ("Connect cluster"); check with `pku status`.
+- Connect the VPN, then log in from the DSH sidebar ("Connect cluster"); check with `pku check`. Send every remote operation through `pku` to keep it on the shared channel.
 - Commands (run `~/.pku-cluster/pku` inside WSL):
   `status` / `run '<cmd>'` / `push` / `pull` / `sbatch` / `jobs` / `log`.
 - Rules: no compute on the login node — always `sbatch`; hardcode the working directory in job
@@ -272,7 +276,7 @@ platform) and `relayHost` (empty = the WSL default gateway).
 
 ```
 DSH page / sidebar
-   │  ① account id + password + OTP (stdin only)
+   │  ① account id + password + OTP (stdin; kept on the host only if "记住密码" is ticked)
    ▼
 login.py (inside WSL, or natively)
    │  ② opens a pty and answers "Password:" / "Verification Code:"
@@ -335,6 +339,7 @@ The plugin writes these files under `~/.pku-cluster/`:
 | `login.py` | `700` | login driver (stdlib pty, no third-party packages); bash targets |
 | `pku` | `700` | command-line helper (`status`/`run`/`push`/`pull`/`sbatch`…); bash targets |
 | `config.json` | `600` | connection parameters + account id (belongs to the target) |
+| `credentials.json` | `600` | password kept by the "记住密码" box (belongs to the host; deleting an entry is enough to forget it) |
 | `target.json` | - | the target selected in the page bar (belongs to the host) |
 | `cm/` | `700` | ControlMaster socket directory (`ssh -O check/exit`); deleting it drops the reuse |
 
@@ -360,6 +365,8 @@ scheduled tasks.
 | Login fails at `connect` | wrong `loginHost`, no VPN, filtered port | check the host; ping works but 22 times out = access control, use the VPN |
 | Commands time out after login | VPN dropped, relay gone | `pku status`; reconnect and log in again |
 | A Diagnose item is red | see its `fix` text | follow it |
+| Ticked "记住密码" but the field is empty next time | the password is keyed by session + account id | check it is the same session and the account id did not change; see whether `~/.pku-cluster/credentials.json` still exists |
+| Login works but it says the password could not be saved | `~/.pku-cluster` is not writable | check the disk and permissions, or keep the directory writable yourself with `autoInstall: false` |
 | Job cannot find its script | the scheduler copies scripts | hardcode the working directory, pass `-D` |
 | Job aborts / OOM | `OMP_NUM_THREADS` is `"4.00"` | truncate to an integer before exporting |
 
@@ -370,8 +377,13 @@ When reporting a bug, include: platform, DSH version, the Diagnose output and th
 
 ## Security and privacy
 
-- **Passwords and OTPs are never stored** — they go over stdin to the driver, are consumed for the
-  two ssh prompts, and dropped. The connection is owned by OpenSSH.
+- **Passwords are not stored by default** — they go over stdin to the driver, answer the two ssh
+  prompts, and are dropped. The connection is owned by OpenSSH.
+- **"记住密码" is an explicit choice** — only then is the password written, and only after a
+  successful login, in plaintext to `~/.pku-cluster/credentials.json` (mode `600` on POSIX; on
+  Windows it relies on the permissions of your user profile). The one-time code is **never** stored,
+  so two-factor authentication still applies to every new connection. Un-ticking the box deletes the
+  saved entry immediately.
 - The account id is not a secret, but it is still written with mode `600`.
 - **Every HTTP route accepts loopback only**: the remote address must be `127.0.0.1` / `::1` and
   the `Host` header must be `localhost` / `127.0.0.1`. Exposing DSH over the LAN therefore does not
@@ -417,6 +429,7 @@ When reporting a bug, include: platform, DSH version, the Diagnose output and th
 dsh-pku-cluster/
 ├─ lib/
 │  ├─ index.js       host plugin: routes, built-in relay, asset install, page
+│  ├─ credentials.js optional "remember password" store (host-side, mode 600)
 │  └─ client.js      client module: sidebar button (sidebar.footer.action)
 ├─ resources/
 │  ├─ login.py       login driver (stdlib pty)
@@ -474,7 +487,9 @@ Reconnect it and log in again; the panel dot turns red.
 No. The password travels over stdin to a pty and never goes through a shell.
 
 **Does the plugin store my password?**
-No. Password and OTP exist only briefly in memory to answer ssh's two prompts.
+Only if you tick "记住密码": a successful login writes it to `~/.pku-cluster/credentials.json` and
+the next visit prefills the form. Leave the box clear and nothing is written. The OTP is never
+stored, so a new connection still asks for the second factor.
 
 **Can I point it at another cluster?**
 `loginHost` / `loginPort` work for any password + OTP SSH host, but `pku jobs`/`sbatch` assume

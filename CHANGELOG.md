@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.3.0 — 2026-12-07
+
+**Features**
+
+- **「记住密码」** — a checkbox under the password field. Ticked, a *successful* login writes the
+  password to the host-side `~/.pku-cluster/credentials.json` (mode `600`), and the next visit
+  prefills the form. Un-ticked, nothing is written, and a previously saved password is deleted as
+  soon as the box is cleared. A failed attempt never touches what is stored, so an expired code does
+  not throw the saved password away. The OTP is **never** stored — two-factor still applies to every
+  connection, and the password is only kept, not used to skip authentication.
+- The stored password is keyed by session **and** account id (`wm1:login` ≠ `wm1:data`), so switching
+  to another account never prefills the old one's password. The page fetches it once per selected
+  session; the 10-second `/api/state` poll only carries the boolean `remembered`.
+
+**Notes**
+
+- The saved password is plaintext with mode `600` — the same trade-off every command-line password
+  cache makes. On Windows the mode is advisory and the user profile's permissions do the work.
+  Uninstall: delete `~/.pku-cluster/credentials.json` (or `rm -rf ~/.pku-cluster`).
+- `tests/test_credentials.mjs` covers per-session entries, account scoping, immediate forget, the file
+  disappearing with its last entry, a corrupt file reading as empty, and `0600` where POSIX modes
+  exist.
+- API: new `GET /api/credential?key=…&user=…` and `POST /api/forget`; `/api/login` accepts
+  `remember: true` and answers with `remembered` / `rememberError`.
+
 ## 0.2.4 — 2026-12-07
 
 **Fixes**

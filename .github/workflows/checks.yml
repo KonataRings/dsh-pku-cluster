@@ -19,6 +19,7 @@ jobs:
           node --check lib/targets.js
           node --check lib/paths.js
           node --check lib/clusters.js
+          node --check lib/credentials.js
       - name: Target list parsing
         run: |
           node --input-type=module - <<'JS'
@@ -36,7 +37,7 @@ jobs:
         run: node -e "JSON.parse(require('node:fs').readFileSync('package.json','utf8'))"
       - name: Python helper syntax
         run: |
-          python3 -m py_compile resources/login.py
+          python3 -m py_compile resources/login.py resources/channel.py resources/channel_server.py
           python3 - <<'PY'
           import ast, pathlib
           ast.parse(pathlib.Path('resources/login.py').read_text())
@@ -48,7 +49,11 @@ jobs:
         run: python3 tests/test_login_prompts.py
       - name: Sidebar entry registration
         run: node tests/test_client_slots.mjs
-      - name: pku target resolution and stale sockets
+      - name: Remember-password store
+        run: node tests/test_credentials.mjs
+      - name: Remember-password routes and page
+        run: node tests/test_remember_api.mjs
+      - name: pku target resolution, single SSH channel and transfers
         run: bash tests/test_pku.sh
       - name: YAML patch file parses
         run: |

@@ -110,24 +110,59 @@ case "$out" in
 esac
 wait "$lock_holder" 2>/dev/null || true
 
-# 8. A command that never answers is dropped by the client-side deadline, so a
-#    stuck filesystem read on the cluster cannot hold the session forever.
-mkdir -p "$work/slowbin"
-cat > "$work/slowbin/ssh" <<'SH'
-#!/bin/sh
+# The fake SSH transport permits one remote exec for the entire login.
+export TRANSPORT_TEST="$work"
+mkdir -p "$work/remote"
+cat > "$work/bin/ssh" <<'SH'
+#!/usr/bin/env bash
 case "$*" in
-  *" -O "*) exit 0 ;;
+  *" -O check "*) printf 'Master running (pid=1234)\r\n' >&2; exit 0 ;;
+  *" -O exit "*) kill "$(cat "$TRANSPORT_TEST/transport.pid")"; exit $? ;;
 esac
-sleep 5
+printf 'open\n' >> "$TRANSPORT_TEST/opens"
+[ "$(wc -l < "$TRANSPORT_TEST/opens")" -eq 1 ] || exit 255
+echo "$$" > "$TRANSPORT_TEST/transport.pid"
+cd "$TRANSPORT_TEST/remote" || exit 1
+exec sh -c "${!#}"
 SH
-chmod +x "$work/slowbin/ssh"
-start=$(date +%s)
-out=$(PATH="$work/slowbin:$PATH" PKU_LOG_TIMEOUT=1 bash "$pku" -c wm1:login log some.log 35 2>&1 || true)
-elapsed=$(( $(date +%s) - start ))
-case "$out" in
-  *"no answer after 1s"*) ;;
-  *) fail "expected the deadline message, got: $out" ;;
-esac
-[ "$elapsed" -le 3 ] || fail "the deadline took ${elapsed}s, expected about 1s"
+chmod +x "$work/bin/ssh"
 
-echo "pku: target resolution, stale sockets, session lock and deadlines OK"
+out=$(bash "$pku" -c wm1:login check)
+expect "$out" "Master running"
+test ! -e "$work/opens" || fail "check opened a remote channel"
+out=$(bash "$pku" -c wm1:login run 'echo first')
+expect "$out" "first"
+out=$(bash "$pku" -c wm1:login run 'echo second; echo error-stream >&2; exit 7' 2>&1) && fail "lost remote exit status"
+expect "$out" "second"
+expect "$out" "error-stream"
+out=$(PKU_RUN_TIMEOUT=0.5 bash "$pku" -c wm1:login run 'sleep 8' 2>&1) && fail "timeout unexpectedly succeeded"
+expect "$out" "remote command timed out after 0.5s"
+out=$(bash "$pku" -c wm1:login run 'echo recovered')
+expect "$out" "recovered"
+
+# Cancel a local caller and confirm the next request works over the same channel.
+timeout 1s bash "$pku" -c wm1:login run 'sleep 20' && fail "cancellation unexpectedly succeeded"
+out=$(timeout 5s bash "$pku" -c wm1:login run 'echo after-cancel')
+expect "$out" "after-cancel"
+
+if command -v rsync >/dev/null; then
+  python3 -c 'import sys; open(sys.argv[1], "wb").write(bytes(range(256)) * 2049)' "$work/input"
+  mkdir "$work/remote/a folder"
+  bash "$pku" -c wm1:login push "$work/input" 'a folder/data file'
+  bash "$pku" -c wm1:login pull 'a folder/data file' "$work/result"
+  cmp "$work/input" "$work/result"
+  cat > "$work/bin/sbatch" <<'SH'
+#!/bin/sh
+test -f "$1" && echo 'job submitted'
+SH
+  chmod +x "$work/bin/sbatch"
+  out=$(bash "$pku" -c wm1:login sbatch "$work/input" jobs)
+  expect "$out" "job submitted"
+fi
+
+bash "$pku" -c wm1:login down
+out=$(bash "$pku" -c wm1:login run 'echo unexpected' 2>&1) && fail "dead channel unexpectedly succeeded"
+expect "$out" "SSH command channel closed"
+[ "$(wc -l < "$work/opens")" -eq 1 ] || fail "opened more than one remote command channel"
+
+echo "pku: single SSH channel, exit codes, cancellation, deadlines and transfers OK"

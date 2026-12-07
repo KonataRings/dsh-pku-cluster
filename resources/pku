@@ -17,8 +17,7 @@
 #            whose port is allocated per session
 #   direct - Linux/macOS: ssh goes straight to the endpoint
 #
-# Every command reuses the ControlMaster the plugin opened; ssh runs with
-# BatchMode so a dead master fails immediately instead of waiting for a prompt.
+# Commands share one remote channel opened over the authenticated ControlMaster.
 set -uo pipefail
 
 CONF_DIR="${PKU_CLUSTER_DIR:-$HOME/.pku-cluster}"
@@ -132,16 +131,19 @@ socket_path() {
 H="${PKU_HOST:-$HOST}"
 H_OPTS=( -o "HostName=$HOST" -o "Port=$PORT" )
 [ -n "${USER:-}" ] && H_OPTS+=( -o "User=$USER" )
-H_OPTS+=( -o "ControlMaster=auto" -o "ControlPath=$CP" -o "ControlPersist=8h" \
+H_OPTS+=( -o "ControlMaster=no" -o "ControlPath=$CP" \
           -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -o TCPKeepAlive=yes \
           -o BatchMode=yes -o ConnectTimeout=20 -o PasswordAuthentication=no )
 
-check() { ssh "${H_OPTS[@]}" -O check "$H" 2>/dev/null; }
+check() { ssh "${H_OPTS[@]}" -O check "$H"; }
 
 # A master that died leaves its socket behind, and ssh will sit on it until it
 # times out. Drop the file when nothing answers on it, then say what happened.
 require_master() {
-  if check >/dev/null 2>&1; then return 0; fi
+  if MASTER=$(check 2>&1); then
+    MASTER=${MASTER//$'\r'/}
+    return 0
+  fi
   local sock
   sock=$(socket_path)
   if [ -S "$sock" ]; then
@@ -151,16 +153,10 @@ require_master() {
   die "session '$KEY' is not connected (no socket at $sock); log in from the DSH sidebar ('Connect cluster') first"
 }
 
-# --- one session at a time -------------------------------------------------
-# These login nodes run an old sshd (OpenSSH 7.4) that does not survive a second
-# session on one multiplexed connection: the master dies on the spot and every
-# later command fails with "mux_client_request_session: read from master failed:
-# Broken pipe". A long or stalled command occupies the only session slot, so
-# serialising is what keeps it from taking the shared connection down with it.
-LOCKFILE=""
+# Serialize all operations using the shared command channel, including rsync.
 run_locked() {
   local dir="$CONF_DIR/locks" wait_for="${PKU_LOCK_TIMEOUT:-120}" lock rc
-  mkdir -p "$dir" 2>/dev/null || { dispatch "$@"; return $?; }
+  mkdir -p "$dir" 2>/dev/null || die "cannot create session lock directory '$dir'"
   lock="$dir/$(printf '%s' "$KEY" | sed 's/:/-/g; s/[^0-9A-Za-z._-]\+/-/g').lock"
   # A block redirection, not `exec 9>…`: a failed exec redirection takes the
   # whole non-interactive shell down without a word.
@@ -169,82 +165,58 @@ run_locked() {
       || die "another pku command is still using '$KEY' (waited ${wait_for}s); finish it or raise PKU_LOCK_TIMEOUT"
     dispatch "$@"
     rc=$?
-    broken_connection_hint "$rc"
     return "$rc"
   } 9>"$lock"
 }
 
-# Wrap a remote command so a stalled one cannot hold the session forever.
-# PKU_RUN_TIMEOUT=0 disables the wrapper.
-remote_with_timeout() {
-  local limit="${PKU_RUN_TIMEOUT:-300}"
-  if [ "$limit" = "0" ] || ! command -v timeout >/dev/null 2>&1; then
-    printf '%s' "$*"
-    return 0
-  fi
-  printf 'timeout -k 5 %s sh -c %q' "$limit" "$*"
+CHANNEL="$(dirname "${BASH_SOURCE[0]}")/channel.py"
+
+start_channel() {
+  require_master
+  PKU_CHANNEL_SOCKET=$(python3 -B "$CHANNEL" start "$CONF_DIR" "$KEY" "$MASTER|$(socket_path)" \
+    ssh "${H_OPTS[@]}" -T -o ProxyCommand=false "$H") || return "$?"
+  export PKU_CHANNEL_SOCKET
 }
 
-# Hard client-side deadline. A remote process stuck in an uninterruptible read
-# (an NFS export that stops answering is the one seen here) never returns and
-# never honours a remote `timeout`, so the ssh client must be killed instead:
-# the channel goes away, the multiplexed master stays alive, and the next
-# command starts clean. The first watchdog argument is the budget in seconds;
-# 0 disables it.
-with_deadline() {
-  local limit="${1:-0}" rc=0 pid dog
-  shift
-  if [ "$limit" = "0" ]; then
-    "$@"
-    return $?
-  fi
-  # setsid gives the command its own process group, so the deadline can kill the
-  # whole tree: killing only ssh would leave its children holding the pipe open.
-  if command -v setsid >/dev/null 2>&1; then
-    setsid "$@" &
-    pid=$!
-    ( sleep "$limit"; kill -9 -"$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null ) &
-  else
-    "$@" &
-    pid=$!
-    ( sleep "$limit"; kill -9 "$pid" 2>/dev/null ) &
-  fi
-  dog=$!
-  wait "$pid" || rc=$?
-  kill "$dog" 2>/dev/null
-  wait "$dog" 2>/dev/null
-  if [ "$rc" -eq 137 ]; then
-    printf 'error: no answer after %ss — the command was dropped (the remote side may be stuck in a filesystem read); the connection is kept\n' "$limit" >&2
-    return 124
-  fi
-  return "$rc"
+remote() {
+  python3 -B "$CHANNEL" run "$PKU_CHANNEL_SOCKET" "$1" "$2"
 }
 
-do_sbatch() {
-  ssh "${H_OPTS[@]}" "$H" "mkdir -p $rd" \
-    && rsync -az -e "ssh ${H_OPTS[*]}" "$f" "$H:$rd/" \
-    && ssh "${H_OPTS[@]}" "$H" "cd $rd && sbatch $(basename "$f")"
+transfer() {
+  # rsync expects a shell command string for its transport.
+  local transport
+  transport=$(python3 -B -c 'import shlex, sys; print("python3 -B " + shlex.quote(sys.argv[1]) + " rsync")' "$CHANNEL")
+  PKU_CHANNEL_TIMEOUT="${PKU_TRANSFER_TIMEOUT:-1800}" rsync -e "$transport" "$@"
 }
 
 dispatch() {
 case "${1:-}" in
-  status)  require_master
-           with_deadline "${PKU_STATUS_TIMEOUT:-30}" ssh "${H_OPTS[@]}" "$H" 'echo "host: $(hostname)"; echo "user: $(whoami)"; echo "home: $(pwd)"; echo "load: $(uptime | sed "s/.*load average: //")"' ;;
-  run)     require_master; shift; [ $# -ge 1 ] || die "usage: pku run '<command>'"
-           with_deadline "${PKU_RUN_TIMEOUT:-300}" ssh "${H_OPTS[@]}" "$H" "$(remote_with_timeout "$*")" ;;
-  push)    require_master; shift; [ $# -eq 2 ] || die "usage: pku push <local> <remote>"
-           with_deadline "${PKU_TRANSFER_TIMEOUT:-1800}" rsync -avz -e "ssh ${H_OPTS[*]}" "$1" "$H:$2" ;;
-  pull)    require_master; shift; [ $# -eq 2 ] || die "usage: pku pull <remote> <local>"
-           with_deadline "${PKU_TRANSFER_TIMEOUT:-1800}" rsync -avz -e "ssh ${H_OPTS[*]}" "$H:$1" "$2" ;;
-  sbatch)  require_master; shift; [ $# -ge 1 ] || die "usage: pku sbatch <script> [remote_dir]"
-           f="$1"; rd="${2:-~/jobs}"
-           with_deadline "${PKU_TRANSFER_TIMEOUT:-1800}" do_sbatch ;;
-  jobs)    require_master
-           with_deadline "${PKU_STATUS_TIMEOUT:-30}" ssh "${H_OPTS[@]}" "$H" 'squeue -u "$USER" 2>/dev/null || cqueue' ;;
-  log)     require_master; shift; [ $# -ge 1 ] || die "usage: pku log <file> [lines]"
-           with_deadline "${PKU_LOG_TIMEOUT:-60}" ssh "${H_OPTS[@]}" "$H" "tail -n ${2:-60} $1" ;;
-  shell)   require_master; exec ssh "${H_OPTS[@]}" "$H" ;;
-  down)    if with_deadline 20 ssh "${H_OPTS[@]}" -O exit "$H" 2>/dev/null; then
+  check)   require_master; printf '%s\n' "${MASTER:-SSH master is running}" ;;
+  status)  start_channel || return "$?"
+           remote "${PKU_STATUS_TIMEOUT:-30}" 'echo "host: $(hostname)"; echo "user: $(whoami)"; echo "home: $(pwd)"; echo "load: $(uptime | sed "s/.*load average: //")"' ;;
+  run)     shift; [ $# -ge 1 ] || die "usage: pku run '<command>'"
+           start_channel || return "$?"
+           python3 -B "$CHANNEL" run-stdin "$PKU_CHANNEL_SOCKET" "${PKU_RUN_TIMEOUT:-300}" "$*" ;;
+  push)    shift; [ $# -eq 2 ] || die "usage: pku push <local> <remote>"
+           start_channel || return "$?"
+           transfer -avz -- "$1" "pku:$2" ;;
+  pull)    shift; [ $# -eq 2 ] || die "usage: pku pull <remote> <local>"
+           start_channel || return "$?"
+           transfer -avz -- "pku:$1" "$2" ;;
+  sbatch)  shift; [ $# -ge 1 ] || die "usage: pku sbatch <script> [remote_dir]"
+           start_channel || return "$?"
+           local file="$1" remote_dir="${2:-~/jobs}" budget="${PKU_TRANSFER_TIMEOUT:-1800}"
+           remote "$budget" "mkdir -p $remote_dir" \
+             && transfer -az -- "$file" "pku:$remote_dir/" \
+             && remote "$budget" "cd $remote_dir && sbatch $(basename "$file")" ;;
+  jobs)    start_channel || return "$?"
+           remote "${PKU_STATUS_TIMEOUT:-30}" 'squeue -u "$USER" 2>/dev/null || cqueue' ;;
+  log)     shift; [ $# -ge 1 ] || die "usage: pku log <file> [lines]"
+           start_channel || return "$?"
+           remote "${PKU_LOG_TIMEOUT:-60}" "tail -n ${2:-60} $1" ;;
+  shell)   start_channel || return "$?"
+           python3 -B "$CHANNEL" shell "$PKU_CHANNEL_SOCKET" ;;
+  down)    if ssh "${H_OPTS[@]}" -O exit "$H" >/dev/null 2>&1; then
              echo "disconnected $KEY"
            else
              sock=$(socket_path)
@@ -269,6 +241,7 @@ usage: pku [-c <cluster>[:<endpoint>]] <command>
   -c, --cluster <key>  session to use, e.g. wm1 or wm1:data (default: the one
                        selected in the plugin page)
 
+  check                check the local SSH master without opening a remote channel
   status               connection state + login node info
   run '<command>'      run a command on the login node (no heavy compute!)
   push <local> <remote>  upload with rsync
@@ -289,22 +262,6 @@ environment:
 EOF
   ;;
 esac
-}
-
-# 255 is ssh's own failure code: say that the connection died under us instead
-# of leaving the next command to rediscover it.
-broken_connection_hint() {
-  local rc="${1:-0}" sock
-  [ "$rc" -eq 255 ] || return 0
-  check >/dev/null 2>&1 && return 0
-  sock=$(socket_path)
-  [ -S "$sock" ] && rm -f "$sock" 2>/dev/null
-  cat >&2 <<EOF
-note: the multiplexed connection for '$KEY' is gone.
-  Two sessions at once kill it on this cluster's sshd, and a stalled command
-  can hold the only session slot. The stale socket was removed — log in again
-  from the DSH sidebar, and bound long commands with PKU_RUN_TIMEOUT.
-EOF
 }
 
 # Commands that talk to the cluster take the session lock; the rest do not.
